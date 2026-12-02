@@ -115,6 +115,48 @@ app.post("/moncash/payment", async (req, res) => {
   }
 });
 
+// S4C.1: authenticated sandbox payment lookup; no order mutation.
+app.post("/moncash/verify", async (req, res) => {
+  res.set("Cache-Control", "no-store");
+  if (process.env.RAILWAY_ENVIRONMENT_NAME !== "staging" ||
+      process.env.ZOT_MONCASH_VERIFY_TEST !== "true") {
+    return res.status(404).json({ success: false });
+  }
+  const secret = process.env.ZOT_MONCASH_INTERNAL_KEY || "";
+  const supplied = req.get("X-ZOT-Internal-Key") || "";
+  const crypto = require("node:crypto");
+  if (secret.length < 32 || Buffer.byteLength(secret) !== Buffer.byteLength(supplied) ||
+      !crypto.timingSafeEqual(Buffer.from(secret), Buffer.from(supplied))) {
+    return res.status(401).json({ success: false, error: "Unauthorized" });
+  }
+  const orderId = req.body?.orderId;
+  if (typeof orderId !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(orderId)) {
+    return res.status(400).json({ success: false, error: "Invalid order ID" });
+  }
+  try {
+    const token = await getMonCashToken();
+    const response = await fetch(`${MONCASH_API}/v1/RetrieveOrderPayment`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/json",
+        "Content-Type": "application/json" },
+      body: JSON.stringify({ orderId }), signal: AbortSignal.timeout(15000)
+    });
+    const data = await response.json();
+    const payment = data?.payment;
+    if (!response.ok || Number(data.status) !== 200 ||
+        payment?.message !== "successful" || String(payment.reference) !== orderId ||
+        !String(payment.transaction_id || "").trim() ||
+        !Number.isFinite(Number(payment.cost)) || Number(payment.cost) <= 0) {
+      return res.status(409).json({ success: false, error: "Payment not verified" });
+    }
+    return res.json({ success: true, mode: "sandbox", orderId,
+      transactionId: String(payment.transaction_id), amount: Number(payment.cost), currency: "HTG" });
+  } catch (error) {
+    console.warn("S4C.1 MonCash verification failed", error.name);
+    return res.status(502).json({ success: false, error: "MonCash verification unavailable" });
+  }
+});
+
 app.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
 });
