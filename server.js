@@ -61,6 +61,21 @@ app.post("/moncash/payment", (req, res) => {
   return res.status(410).json({ success: false, error: "Legacy payment creation disabled" });
 });
 
+// Native sandbox checkout bridge; only persisted ZOT test order references.
+app.post("/moncash/native-payment-test", async (req,res)=>{
+ if(!monCashTestAuthorized(req,res))return;
+ const {orderId,amountMinor}=req.body||{};
+ if(typeof orderId!=="string"||!/^zothtg_[a-f0-9]{32}$/.test(orderId)||!Number.isSafeInteger(amountMinor)||amountMinor<1||amountMinor>100000000)return res.status(400).json({success:false});
+ try{
+  const token=await getMonCashToken();
+  const r=await fetch(`${MONCASH_API}/v1/CreatePayment`,{method:"POST",headers:{Authorization:`Bearer ${token}`,Accept:"application/json","Content-Type":"application/json"},body:JSON.stringify({orderId,amount:amountMinor/100}),redirect:"error",signal:AbortSignal.timeout(15000)});
+  const d=await r.json(), t=d?.payment_token?.token;
+  if(!r.ok||typeof t!=="string"||!t.trim()||t.length>4096)throw Error("Payment creation not confirmed");
+  const u=new URL("https://sandbox.moncashbutton.digicelgroup.com/Moncash-middleware/Payment/Redirect");u.searchParams.set("token",t);
+  return res.json({success:true,mode:"sandbox",currency:"HTG",orderId,amountMinor,paymentUrl:u.href});
+ }catch(_){return res.status(502).json({success:false,error:"Payment creation not confirmed; do not retry this reference."});}
+});
+
 // Only authenticated server-to-server callers can test OAuth. No payment.
 app.post("/moncash/readiness", async (req, res) => {
   if (!monCashTestAuthorized(req, res)) return;
