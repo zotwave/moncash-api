@@ -8,9 +8,6 @@ const PORT = process.env.PORT || 3000;
 const MONCASH_API =
   "https://sandbox.moncashbutton.digicelgroup.com/Api";
 
-const MONCASH_GATEWAY =
-  "https://sandbox.moncashbutton.digicelgroup.com/Moncash-middleware";
-
 // Test API
 app.get("/", (req, res) => {
   res.json({
@@ -18,117 +15,69 @@ app.get("/", (req, res) => {
   });
 });
 
-// Get MonCash access token
+// Staging-only MonCash authentication bridge. Never return an access token.
+const crypto = require("node:crypto");
+function monCashTestAuthorized(req, res) {
+  res.set("Cache-Control", "no-store");
+  if (process.env.RAILWAY_ENVIRONMENT_NAME !== "staging" ||
+      process.env.ZOT_MONCASH_VERIFY_TEST !== "true") {
+    res.status(404).json({ success: false }); return false;
+  }
+  const secret = process.env.ZOT_MONCASH_INTERNAL_KEY || "";
+  const supplied = req.get("X-ZOT-Internal-Key") || "";
+  if (Buffer.byteLength(secret) < 32 || Buffer.byteLength(secret) !== Buffer.byteLength(supplied) ||
+      !crypto.timingSafeEqual(Buffer.from(secret), Buffer.from(supplied))) {
+    res.status(401).json({ success: false, error: "Unauthorized" }); return false;
+  }
+  return true;
+}
+
 async function getMonCashToken() {
   const clientId = process.env.MONCASH_CLIENT_ID;
   const clientSecret = process.env.MONCASH_CLIENT_SECRET;
-
-  if (!clientId || !clientSecret) {
-    throw new Error("MonCash credentials are missing");
-  }
-
-  const credentials = Buffer
-    .from(`${clientId}:${clientSecret}`)
-    .toString("base64");
-
+  if (!clientId || !clientSecret) throw new Error("Credentials unavailable");
   const response = await fetch(`${MONCASH_API}/oauth/token`, {
     method: "POST",
     headers: {
-      "Authorization": `Basic ${credentials}`,
-      "Accept": "application/json",
+      Authorization: "Basic " + Buffer.from(clientId + ":" + clientSecret).toString("base64"),
+      Accept: "application/json",
       "Content-Type": "application/x-www-form-urlencoded"
     },
-    body: "scope=read,write&grant_type=client_credentials"
+    body: "scope=read,write&grant_type=client_credentials",
+    redirect: "error",
+    signal: AbortSignal.timeout(10000)
   });
-
+  if (!response.ok) throw new Error("Provider authorization failed");
   const data = await response.json();
-
-  if (!response.ok) {
-    throw new Error(JSON.stringify(data));
-  }
-
+  if (typeof data.access_token !== "string" || !data.access_token.trim())
+    throw new Error("Provider token unavailable");
   return data.access_token;
 }
 
-// Create MonCash payment
-app.post("/moncash/payment", async (req, res) => {
+// This old unprotected checkout is retired in the staging branch. A future
+// native checkout must create an authenticated, persisted order first.
+app.post("/moncash/payment", (req, res) => {
+  res.set("Cache-Control", "no-store");
+  return res.status(410).json({ success: false, error: "Legacy payment creation disabled" });
+});
+
+// Only authenticated server-to-server callers can test OAuth. No payment.
+app.post("/moncash/readiness", async (req, res) => {
+  if (!monCashTestAuthorized(req, res)) return;
+  if (!process.env.MONCASH_CLIENT_ID || !process.env.MONCASH_CLIENT_SECRET)
+    return res.status(503).json({ success: false, error: "Merchant credentials unavailable" });
   try {
-    const { amount, orderId } = req.body;
-
-    if (!amount || !orderId) {
-      return res.status(400).json({
-        error: "amount and orderId are required"
-      });
-    }
-
-    const token = await getMonCashToken();
-
-    const response = await fetch(
-      `${MONCASH_API}/v1/CreatePayment`,
-      {
-        method: "POST",
-        headers: {
-          "Authorization": `Bearer ${token}`,
-          "Accept": "application/json",
-          "Content-Type": "application/json"
-        },
-        body: JSON.stringify({
-          amount: amount,
-          orderId: orderId
-        })
-      }
-    );
-
-    const data = await response.json();
-
-    if (!response.ok) {
-      return res.status(response.status).json(data);
-    }
-
-    const paymentToken = data?.payment_token?.token;
-
-    if (!paymentToken) {
-      return res.status(500).json({
-        error: "MonCash did not return a payment token",
-        data
-      });
-    }
-
-    const paymentUrl =
-      `${MONCASH_GATEWAY}/Payment/Redirect?token=${paymentToken}`;
-
-    res.json({
-      success: true,
-      orderId,
-      amount,
-      paymentUrl,
-      data
-    });
-
-  } catch (error) {
-    console.error("MonCash payment error:", error);
-
-    res.status(500).json({
-      success: false,
-      error: error.message
-    });
+    await getMonCashToken();
+    return res.json({ success: true, mode: "sandbox", oauth: "verified",
+      currency: "HTG", payment_created: false });
+  } catch (_) {
+    return res.status(502).json({ success: false, error: "Sandbox authorization not verified" });
   }
 });
 
 // S4C.1: authenticated sandbox payment lookup; no order mutation.
 app.post("/moncash/verify", async (req, res) => {
-  res.set("Cache-Control", "no-store");
-  if (process.env.RAILWAY_ENVIRONMENT_NAME !== "staging" ||
-      process.env.ZOT_MONCASH_VERIFY_TEST !== "true") {
-    return res.status(404).json({ success: false });
-  }
-  const secret = process.env.ZOT_MONCASH_INTERNAL_KEY || "";
-  const supplied = req.get("X-ZOT-Internal-Key") || "";
-  const crypto = require("node:crypto");
-  if (secret.length < 32 || Buffer.byteLength(secret) !== Buffer.byteLength(supplied) ||
-      !crypto.timingSafeEqual(Buffer.from(secret), Buffer.from(supplied))) {
-    return res.status(401).json({ success: false, error: "Unauthorized" });
-  }
+  if (!monCashTestAuthorized(req, res)) return;
   const orderId = req.body?.orderId;
   if (typeof orderId !== "string" || !/^[A-Za-z0-9_-]{1,100}$/.test(orderId)) {
     return res.status(400).json({ success: false, error: "Invalid order ID" });
@@ -139,7 +88,7 @@ app.post("/moncash/verify", async (req, res) => {
       method: "POST",
       headers: { Authorization: `Bearer ${token}`, Accept: "application/json",
         "Content-Type": "application/json" },
-      body: JSON.stringify({ orderId }), signal: AbortSignal.timeout(15000)
+      body: JSON.stringify({ orderId }), redirect: "error", signal: AbortSignal.timeout(15000)
     });
     const data = await response.json();
     const payment = data?.payment;
